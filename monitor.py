@@ -30,6 +30,7 @@ DEFAULT_INTERVAL = 60  # seconds
 DEFAULT_BUZZ_INTERVAL = 10  # seconds between phone buzzes
 DEFAULT_ALARM_TIMEOUT = 900  # 15 min max alarm safety cap
 ALARM_SOUND = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
+SCRIPT_DIR = Path(__file__).resolve().parent
 
 
 def log(msg: str) -> None:
@@ -180,34 +181,75 @@ def send_ntfy_notification(
     return False
 
 
-def publish_remote_stop(stop_topic: str) -> None:
+def publish_remote_stop(stop_topic: str) -> bool:
     if not stop_topic:
-        return
+        return False
+    for attempt in range(1, 4):
+        try:
+            req = urllib.request.Request(
+                f"https://ntfy.sh/{stop_topic}",
+                data=b"STOP",
+                headers={"Priority": "min"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    return True
+        except Exception as exc:
+            log(f"Remote STOP publish attempt {attempt}/3 failed: {type(exc).__name__}")
+            time.sleep(1.5)
+    return False
+
+
+def has_remote_stop(stop_topic: str) -> bool:
+    """Check if the real alert for this date was already acknowledged via STOP ALARM."""
+    if not stop_topic:
+        return False
     try:
         req = urllib.request.Request(
-            f"https://ntfy.sh/{stop_topic}",
-            data=b"STOP",
-            headers={"Priority": "min"},
-            method="POST",
+            f"https://ntfy.sh/{stop_topic}/json?poll=1&since=all",
+            headers={"Accept": "application/x-ndjson"},
         )
-        with urllib.request.urlopen(req, timeout=10):
-            pass
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("event") == "message":
+                    return True
     except Exception:
         pass
+    return False
 
 
-def watch_remote_stop(stop_topic: str, since_ts: int, stop_event: threading.Event) -> None:
-    """Stream ntfy stop topic; as soon as user taps STOP ALARM, set stop_event."""
+def watch_remote_stop(
+    stop_topic: str,
+    stop_event: threading.Event,
+    ready_event: threading.Event,
+) -> None:
+    """Stream ntfy stop topic using server clock (immune to local clock skew)."""
     if not stop_topic:
+        ready_event.set()
         return
-    url = f"https://ntfy.sh/{stop_topic}/json?since={since_ts}"
+
+    server_since_ts: int | None = None
     while not stop_event.is_set():
+        url = (
+            f"https://ntfy.sh/{stop_topic}/json"
+            if server_since_ts is None
+            else f"https://ntfy.sh/{stop_topic}/json?since={server_since_ts}"
+        )
         try:
             req = urllib.request.Request(url, headers={"Accept": "application/x-ndjson"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                for raw_line in resp:
-                    if stop_event.is_set():
-                        return
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                while not stop_event.is_set():
+                    raw_line = resp.readline()
+                    if not raw_line:
+                        break
                     line = raw_line.decode("utf-8", errors="ignore").strip()
                     if not line:
                         continue
@@ -215,12 +257,18 @@ def watch_remote_stop(stop_topic: str, since_ts: int, stop_event: threading.Even
                         event = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if event.get("event") == "message":
+                    ev_type = event.get("event")
+                    if ev_type == "open":
+                        if server_since_ts is None and isinstance(event.get("time"), int):
+                            server_since_ts = event["time"]
+                        ready_event.set()
+                    elif ev_type == "message":
                         log("STOP ALARM received from phone/remote! Stopping alarm.")
                         stop_event.set()
                         return
         except Exception:
-            # Socket timeout or transient network blip; reconnect until stopped
+            if server_since_ts is None:
+                server_since_ts = int(time.time()) - 2
             if stop_event.wait(1.0):
                 return
 
@@ -296,6 +344,7 @@ def phone_buzz_loop(
 
 def trigger_persistent_alarm(
     topic: str,
+    stop_topic: str,
     title: str,
     body: str,
     headless: bool,
@@ -303,17 +352,17 @@ def trigger_persistent_alarm(
     buzz_interval: int,
     alarm_timeout: int,
 ) -> None:
-    stop_topic = f"{topic}-stop" if topic else ""
     stop_event = threading.Event()
-    since_ts = int(time.time())
+    ready_event = threading.Event()
 
-    # Start remote STOP listener (hears STOP ALARM button from phone)
+    # Connect STOP listener first so it is ready before buzz #1 arrives on phone
     if stop_topic:
         threading.Thread(
             target=watch_remote_stop,
-            args=(stop_topic, since_ts, stop_event),
+            args=(stop_topic, stop_event, ready_event),
             daemon=True,
         ).start()
+        ready_event.wait(timeout=4.0)
 
     # Start repeated phone buzzes
     phone_thread = threading.Thread(
@@ -377,7 +426,7 @@ def trigger_persistent_alarm(
 
 
 def main() -> int:
-    load_dotenv(Path(__file__).resolve().parent / ".env")
+    load_dotenv(SCRIPT_DIR / ".env")
 
     parser = argparse.ArgumentParser(
         description="Monitor Star Cineplex for Avengers: Doomsday tickets and alert PC + phone."
@@ -400,10 +449,13 @@ def main() -> int:
     topic = args.topic.strip()
 
     if args.test:
+        # Isolated test stop topic so pressing STOP during tests NEVER affects real alerts
+        test_stop_topic = f"{topic}-stop-test" if topic else ""
         test_timeout = min(args.alarm_timeout, 120)
         log(f"Starting TEST alarm (buzzes every {buzz_interval}s, max {test_timeout}s — tap STOP ALARM to stop)...")
         trigger_persistent_alarm(
             topic=topic,
+            stop_topic=test_stop_topic,
             title="TEST: Star Cineplex Ticket Alert",
             body=f"Persistent alarm test for Avengers: Doomsday ({args.date}).",
             headless=args.headless,
@@ -412,6 +464,14 @@ def main() -> int:
             alarm_timeout=test_timeout,
         )
         log("TEST alarm stopped.")
+        return 0
+
+    # Dedicated date-scoped stop topic for the REAL ticket drop
+    real_stop_topic = f"{topic}-stop-{args.date}" if topic else ""
+    marker_file = SCRIPT_DIR / f".alerted-{args.date}"
+
+    if not args.once and not args.dry_run and not args.headless and marker_file.exists():
+        log(f"Already alerted locally for {args.date} ({marker_file.name} exists); exiting cleanly.")
         return 0
 
     mode = "headless (phone only)" if args.headless else "PC + phone"
@@ -432,15 +492,24 @@ def main() -> int:
                 log(f"FOUND! {title}\n{body}")
                 write_github_output("tickets_found", "true")
                 if not args.dry_run:
-                    trigger_persistent_alarm(
-                        topic=topic,
-                        title=title,
-                        body=body,
-                        headless=args.headless,
-                        open_browser=not args.no_open,
-                        buzz_interval=buzz_interval,
-                        alarm_timeout=args.alarm_timeout,
-                    )
+                    if has_remote_stop(real_stop_topic):
+                        log(f"Alert for {args.date} was already acknowledged via STOP ALARM; skipping duplicate buzz.")
+                    else:
+                        trigger_persistent_alarm(
+                            topic=topic,
+                            stop_topic=real_stop_topic,
+                            title=title,
+                            body=body,
+                            headless=args.headless,
+                            open_browser=not args.no_open,
+                            buzz_interval=buzz_interval,
+                            alarm_timeout=args.alarm_timeout,
+                        )
+                    if not args.headless:
+                        try:
+                            marker_file.write_text(datetime.now().isoformat() + "\n", encoding="utf-8")
+                        except Exception:
+                            pass
                 return 0
             else:
                 other = [s for s in shows if s.get("date") == args.date]

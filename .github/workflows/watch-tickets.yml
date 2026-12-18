@@ -10,6 +10,11 @@ on:
         required: false
         default: false
         type: boolean
+      verify_api:
+        description: "Run one quick check against Star Cineplex API (no alert sent)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -27,30 +32,40 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Auto-disable after Dec 22, 2026 (Asia/Dhaka)
-        id: expiry
+      - name: Guard against already-disabled workflow or expired date
+        id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          STATE=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/watch-tickets.yml" --jq '.state')
           TODAY=$(TZ=Asia/Dhaka date +%Y-%m-%d)
-          echo "Today (Asia/Dhaka): $TODAY"
-          if [[ "$TODAY" > "2026-12-22" ]]; then
+          echo "Workflow state: $STATE | Today (Asia/Dhaka): $TODAY"
+          if [[ "${{ github.event_name }}" == "schedule" && "$STATE" != "active" ]]; then
+            echo "Workflow already disabled by an earlier run; exiting cleanly."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$TODAY" > "2026-12-22" ]]; then
             echo "Target date has passed; disabling workflow."
             gh api -X PUT "/repos/${GITHUB_REPOSITORY}/actions/workflows/watch-tickets.yml/disable"
-            echo "expired=true" >> "$GITHUB_OUTPUT"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           else
-            echo "expired=false" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Verify Star Cineplex API from GitHub runner
+        if: steps.guard.outputs.skip != 'true' && github.event_name == 'workflow_dispatch' && inputs.verify_api == true
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python3 monitor.py --headless --once --dry-run || true
+
       - name: Send persistent test phone alert
-        if: steps.expiry.outputs.expired != 'true' && github.event_name == 'workflow_dispatch' && inputs.test_alert == true
+        if: steps.guard.outputs.skip != 'true' && github.event_name == 'workflow_dispatch' && inputs.test_alert == true && inputs.verify_api != true
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: python3 monitor.py --headless --test --buzz-interval 10 --alarm-timeout 90
 
       - name: Poll Star Cineplex every 30s for 4.5 minutes
         id: watch
-        if: steps.expiry.outputs.expired != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert == true)
+        if: steps.guard.outputs.skip != 'true' && !(github.event_name == 'workflow_dispatch' && (inputs.test_alert == true || inputs.verify_api == true))
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
         run: python3 monitor.py --headless --date 2026-12-22 --interval 30 --duration 270 --buzz-interval 10 --alarm-timeout 300

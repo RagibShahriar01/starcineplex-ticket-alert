@@ -1,4 +1,5 @@
 .env
 monitor.log
+.alerted-*
 __pycache__/
 *.pyc
