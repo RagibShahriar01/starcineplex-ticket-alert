@@ -3,6 +3,9 @@
 Star Cineplex Ticket Release Alert (PC + Phone via ntfy.sh)
 Watches Avengers: Doomsday showtimes for a target date (default: 2026-12-22).
 
+When tickets drop, keeps buzzing your phone AND ringing your PC until you tap
+"STOP ALARM" on your phone notification or click "STOP ALARM" on your PC.
+
 Set NTFY_TOPIC via environment variable, a local .env file (gitignored), or --topic.
 """
 
@@ -12,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -23,6 +27,8 @@ SHOWS_API_URL = f"https://api.kichole.com/inventory/api/shows?movieId={MOVIE_ID}
 BOOKING_URL = "https://starcineplex.com/movies/avengers-doomsday"
 DEFAULT_DATE = "2026-12-22"
 DEFAULT_INTERVAL = 60  # seconds
+DEFAULT_BUZZ_INTERVAL = 10  # seconds between phone buzzes
+DEFAULT_ALARM_TIMEOUT = 900  # 15 min max alarm safety cap
 ALARM_SOUND = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
 
 
@@ -120,27 +126,6 @@ def send_pc_notification(title: str, body: str) -> None:
             log("PC desktop notification sent.")
         except Exception as exc:
             log(f"Failed to send PC desktop notification: {exc}")
-    else:
-        log("notify-send not found; skipping PC popup.")
-
-
-def play_pc_alarm(repeats: int = 3) -> None:
-    if shutil.which("canberra-gtk-play"):
-        for _ in range(repeats):
-            if os.path.exists(ALARM_SOUND):
-                subprocess.run(["canberra-gtk-play", "-f", ALARM_SOUND], check=False)
-            else:
-                subprocess.run(["canberra-gtk-play", "-i", "alarm-clock-elapsed"], check=False)
-            time.sleep(0.4)
-        log("PC alarm sound played.")
-    elif shutil.which("paplay") and os.path.exists(ALARM_SOUND):
-        for _ in range(repeats):
-            subprocess.run(["paplay", ALARM_SOUND], check=False)
-            time.sleep(0.4)
-        log("PC alarm sound played.")
-    else:
-        print("\a\a\a", end="", flush=True)
-        log("Audio player not found; triggered terminal bell.")
 
 
 def open_booking_page() -> None:
@@ -156,17 +141,31 @@ def open_booking_page() -> None:
             log(f"Failed to open browser: {exc}")
 
 
-def send_ntfy_notification(topic: str, title: str, body: str, priority: str = "urgent") -> bool:
+def send_ntfy_notification(
+    topic: str,
+    title: str,
+    body: str,
+    stop_topic: str = "",
+    priority: str = "max",
+) -> bool:
     if not topic:
         log("NTFY_TOPIC is not set; skipping phone notification.")
         return False
+
     url = f"https://ntfy.sh/{topic}"
+    actions = []
+    if stop_topic:
+        actions.append(
+            f"http, STOP ALARM, https://ntfy.sh/{stop_topic}, method=POST, body=STOP, clear=true"
+        )
+    actions.append(f"view, Open Star Cineplex, {BOOKING_URL}")
+
     headers = {
         "Title": title,
         "Priority": priority,
-        "Tags": "clapper,rotating_light,ticket",
+        "Tags": "rotating_light,alarm_clock,ticket",
         "Click": BOOKING_URL,
-        "Actions": f"view, Open Star Cineplex, {BOOKING_URL}",
+        "Actions": "; ".join(actions),
     }
     data = body.encode("utf-8")
     for attempt in range(1, 4):
@@ -174,29 +173,207 @@ def send_ntfy_notification(topic: str, title: str, body: str, priority: str = "u
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=15) as resp:
                 if 200 <= resp.status < 300:
-                    log(f"Phone notification sent via ntfy.sh (HTTP {resp.status}).")
                     return True
         except Exception as exc:
-            # Never log URL/topic in case logs are public (e.g. GitHub Actions)
             log(f"ntfy attempt {attempt}/3 failed: {type(exc).__name__}")
             time.sleep(2)
     return False
 
 
-def trigger_alerts(
+def publish_remote_stop(stop_topic: str) -> None:
+    if not stop_topic:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://ntfy.sh/{stop_topic}",
+            data=b"STOP",
+            headers={"Priority": "min"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except Exception:
+        pass
+
+
+def watch_remote_stop(stop_topic: str, since_ts: int, stop_event: threading.Event) -> None:
+    """Stream ntfy stop topic; as soon as user taps STOP ALARM, set stop_event."""
+    if not stop_topic:
+        return
+    url = f"https://ntfy.sh/{stop_topic}/json?since={since_ts}"
+    while not stop_event.is_set():
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/x-ndjson"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                for raw_line in resp:
+                    if stop_event.is_set():
+                        return
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if event.get("event") == "message":
+                        log("STOP ALARM received from phone/remote! Stopping alarm.")
+                        stop_event.set()
+                        return
+        except Exception:
+            # Socket timeout or transient network blip; reconnect until stopped
+            if stop_event.wait(1.0):
+                return
+
+
+def pc_audio_loop(stop_event: threading.Event) -> None:
+    """Continuously play PC alarm sound until stop_event is set."""
+    player_cmd: list[str] | None = None
+    if shutil.which("canberra-gtk-play"):
+        if os.path.exists(ALARM_SOUND):
+            player_cmd = ["canberra-gtk-play", "-f", ALARM_SOUND]
+        else:
+            player_cmd = ["canberra-gtk-play", "-i", "alarm-clock-elapsed"]
+    elif shutil.which("paplay") and os.path.exists(ALARM_SOUND):
+        player_cmd = ["paplay", ALARM_SOUND]
+
+    while not stop_event.is_set():
+        if player_cmd:
+            proc = subprocess.Popen(
+                player_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            while proc.poll() is None:
+                if stop_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    return
+                time.sleep(0.15)
+            if stop_event.wait(0.4):
+                return
+        else:
+            print("\a", end="", flush=True)
+            if stop_event.wait(1.0):
+                return
+
+
+def phone_buzz_loop(
+    topic: str,
+    stop_topic: str,
+    title: str,
+    body: str,
+    buzz_interval: int,
+    alarm_timeout: int,
+    stop_event: threading.Event,
+) -> None:
+    """Repeatedly send urgent ntfy notifications with a STOP ALARM button until stopped."""
+    if not topic:
+        return
+    deadline = time.monotonic() + alarm_timeout
+    buzz_num = 0
+    while not stop_event.is_set() and time.monotonic() < deadline:
+        buzz_num += 1
+        buzz_title = title if buzz_num == 1 else f"[{buzz_num}] {title}"
+        buzz_body = f"{body}\n\nTap 'STOP ALARM' below to silence."
+        ok = send_ntfy_notification(
+            topic=topic,
+            title=buzz_title,
+            body=buzz_body,
+            stop_topic=stop_topic,
+            priority="max",
+        )
+        if ok:
+            log(f"Phone alarm buzz #{buzz_num} sent via ntfy.sh (HTTP 200).")
+        if stop_event.wait(buzz_interval):
+            return
+    if not stop_event.is_set():
+        log(f"Alarm timeout ({alarm_timeout}s) reached; stopping automatically.")
+        stop_event.set()
+
+
+def trigger_persistent_alarm(
     topic: str,
     title: str,
     body: str,
     headless: bool,
     open_browser: bool,
-    alarm_repeats: int,
+    buzz_interval: int,
+    alarm_timeout: int,
 ) -> None:
-    send_ntfy_notification(topic, title, body, priority="urgent")
-    if not headless:
-        send_pc_notification(title, body)
-        if open_browser:
-            open_booking_page()
-        play_pc_alarm(repeats=alarm_repeats)
+    stop_topic = f"{topic}-stop" if topic else ""
+    stop_event = threading.Event()
+    since_ts = int(time.time())
+
+    # Start remote STOP listener (hears STOP ALARM button from phone)
+    if stop_topic:
+        threading.Thread(
+            target=watch_remote_stop,
+            args=(stop_topic, since_ts, stop_event),
+            daemon=True,
+        ).start()
+
+    # Start repeated phone buzzes
+    phone_thread = threading.Thread(
+        target=phone_buzz_loop,
+        args=(topic, stop_topic, title, body, buzz_interval, alarm_timeout, stop_event),
+        daemon=True,
+    )
+    phone_thread.start()
+
+    if headless:
+        phone_thread.join()
+        return
+
+    # PC alerts: desktop notification + optional browser + looping audio + STOP dialog
+    send_pc_notification(title, body)
+    if open_browser:
+        open_booking_page()
+
+    audio_thread = threading.Thread(target=pc_audio_loop, args=(stop_event,), daemon=True)
+    audio_thread.start()
+
+    zenity_proc: subprocess.Popen | None = None
+    if shutil.which("zenity"):
+        zenity_proc = subprocess.Popen(
+            [
+                "zenity",
+                "--warning",
+                "--title",
+                title,
+                "--text",
+                f"{body}\n\nClick STOP ALARM (or tap STOP ALARM on your phone) to silence.",
+                "--ok-label",
+                "STOP ALARM",
+                "--width",
+                "440",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        log("PC STOP ALARM window opened.")
+
+    deadline = time.monotonic() + alarm_timeout
+    try:
+        while not stop_event.is_set() and time.monotonic() < deadline:
+            if zenity_proc is not None and zenity_proc.poll() is not None:
+                log("STOP ALARM clicked on PC! Silencing both PC and phone.")
+                stop_event.set()
+                publish_remote_stop(stop_topic)
+                break
+            time.sleep(0.2)
+    finally:
+        stop_event.set()
+        if zenity_proc is not None and zenity_proc.poll() is None:
+            zenity_proc.terminate()
+            try:
+                zenity_proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                zenity_proc.kill()
+        audio_thread.join(timeout=2)
+        phone_thread.join(timeout=2)
 
 
 def main() -> int:
@@ -209,26 +386,32 @@ def main() -> int:
     parser.add_argument("--topic", default=os.environ.get("NTFY_TOPIC", ""), help="ntfy.sh topic (or set NTFY_TOPIC env)")
     parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help="Polling interval in seconds (min 30)")
     parser.add_argument("--duration", type=int, default=0, help="Stop cleanly after N seconds (0 = run forever)")
+    parser.add_argument("--buzz-interval", type=int, default=DEFAULT_BUZZ_INTERVAL, help="Seconds between phone buzzes (min 5)")
+    parser.add_argument("--alarm-timeout", type=int, default=DEFAULT_ALARM_TIMEOUT, help="Max alarm duration in seconds")
     parser.add_argument("--headless", action="store_true", help="Phone alert only (skip PC popup, audio, browser)")
     parser.add_argument("--once", action="store_true", help="Check once and exit")
-    parser.add_argument("--test", action="store_true", help="Send a test alert now")
+    parser.add_argument("--test", action="store_true", help="Run a persistent TEST alarm with STOP ALARM button")
     parser.add_argument("--dry-run", action="store_true", help="Check API and print results without sending alerts")
     parser.add_argument("--no-open", action="store_true", help="Do not auto-open browser on alert")
     args = parser.parse_args()
 
     interval = max(30, args.interval)
+    buzz_interval = max(5, args.buzz_interval)
     topic = args.topic.strip()
 
     if args.test:
-        log("Sending TEST alert...")
-        trigger_alerts(
+        test_timeout = min(args.alarm_timeout, 120)
+        log(f"Starting TEST alarm (buzzes every {buzz_interval}s, max {test_timeout}s — tap STOP ALARM to stop)...")
+        trigger_persistent_alarm(
             topic=topic,
             title="TEST: Star Cineplex Ticket Alert",
-            body=f"Your alert for Avengers: Doomsday ({args.date}) is working!\n{BOOKING_URL}",
+            body=f"Persistent alarm test for Avengers: Doomsday ({args.date}).",
             headless=args.headless,
             open_browser=False,
-            alarm_repeats=1,
+            buzz_interval=buzz_interval,
+            alarm_timeout=test_timeout,
         )
+        log("TEST alarm stopped.")
         return 0
 
     mode = "headless (phone only)" if args.headless else "PC + phone"
@@ -249,13 +432,14 @@ def main() -> int:
                 log(f"FOUND! {title}\n{body}")
                 write_github_output("tickets_found", "true")
                 if not args.dry_run:
-                    trigger_alerts(
+                    trigger_persistent_alarm(
                         topic=topic,
                         title=title,
                         body=body,
                         headless=args.headless,
                         open_browser=not args.no_open,
-                        alarm_repeats=3,
+                        buzz_interval=buzz_interval,
+                        alarm_timeout=args.alarm_timeout,
                     )
                 return 0
             else:
