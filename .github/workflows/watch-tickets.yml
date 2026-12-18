@@ -1,0 +1,64 @@
+name: Watch Star Cineplex Tickets (22 Dec 2026)
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Send a test push notification to your phone right now"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: starcineplex-watch-tickets
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-disable after Dec 22, 2026 (Asia/Dhaka)
+        id: expiry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TODAY=$(TZ=Asia/Dhaka date +%Y-%m-%d)
+          echo "Today (Asia/Dhaka): $TODAY"
+          if [[ "$TODAY" > "2026-12-22" ]]; then
+            echo "Target date has passed; disabling workflow."
+            gh api -X PUT "/repos/${GITHUB_REPOSITORY}/actions/workflows/watch-tickets.yml/disable"
+            echo "expired=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "expired=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Send test phone alert
+        if: steps.expiry.outputs.expired != 'true' && github.event_name == 'workflow_dispatch' && inputs.test_alert == true
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python3 monitor.py --headless --test
+
+      - name: Poll Star Cineplex every 30s for 4.5 minutes
+        id: watch
+        if: steps.expiry.outputs.expired != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert == true)
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python3 monitor.py --headless --date 2026-12-22 --interval 30 --duration 270
+
+      - name: Disable workflow once tickets are found (prevent repeat spam)
+        if: steps.watch.outputs.tickets_found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Tickets found and alert sent! Disabling workflow to prevent repeat alerts."
+          gh api -X PUT "/repos/${GITHUB_REPOSITORY}/actions/workflows/watch-tickets.yml/disable"
