@@ -40,7 +40,7 @@ jobs:
           STATE=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/watch-tickets.yml" --jq '.state')
           TODAY=$(TZ=Asia/Dhaka date +%Y-%m-%d)
           echo "Workflow state: $STATE | Today (Asia/Dhaka): $TODAY"
-          if [[ "${{ github.event_name }}" == "schedule" && "$STATE" != "active" ]]; then
+          if [[ "$STATE" != "active" && "${{ inputs.test_alert }}" != "true" && "${{ inputs.verify_api }}" != "true" ]]; then
             echo "Workflow already disabled by an earlier run; exiting cleanly."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           elif [[ "$TODAY" > "2026-12-22" ]]; then
